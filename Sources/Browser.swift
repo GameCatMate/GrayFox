@@ -124,7 +124,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     init(isPrivate: Bool = false, defaults: UserDefaults = .standard, downloadsDirectory: URL? = nil,
          privateSession: PrivateBrowsingSession? = nil, passwordVault: PasswordVault = PasswordVault()) {
         self.isPrivate = isPrivate
-        siteIcons = SiteIcons(isPrivate: isPrivate)
+        siteIcons = SiteIcons()
         self.defaults = defaults
         self.passwordVault = passwordVault
         downloads = Downloads(directory: downloadsDirectory, defaults: isPrivate ? nil : defaults, preferences: defaults)
@@ -220,8 +220,8 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         config.preferences.minimumFontSize = BrowserPreference.minimumFont(in: defaults)
-        TabAudio.install(in: config.userContentController, muted: tab.saved.muted == true)
         let web = WKWebView(frame: .zero, configuration: config)
+        if tab.saved.muted == true { TabAudio.update(web, muted: true) }
         web.pageZoom = tab.pageZoomOverride.map { CGFloat($0) / 100 } ?? defaultPageZoom
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -780,15 +780,19 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 const icons = links.filter(link => link.rel.toLowerCase().split(/\\s+/).includes('icon'));
                 const touch = links.filter(link => link.rel.toLowerCase() === 'apple-touch-icon');
                 icons.sort((a, b) => Number(a.type === 'image/svg+xml') - Number(b.type === 'image/svg+xml'));
-                return [...icons, ...touch].map(link => link.href).find(value => /^https?:/i.test(value)) ?? null;
+                return [...icons, ...touch].map(link => link.href).find(value => { try { return new URL(value).origin === location.origin; } catch { return false; } }) ?? null;
                 """, arguments: [:], in: nil, contentWorld: .defaultClient)
-            guard web.url == url, let text = result as? String, let iconURL = URL(string: text),
-                  Address.isWeb(iconURL), let tab = tabs.first(where: { $0.view === web }),
-                  tab.saved.page?.url == url, tab.saved.page?.iconURL != iconURL else { return }
-            tab.saved.page?.iconURL = iconURL
-            siteIcons.remember(iconURL, for: url)
-            objectWillChange.send()
-            save()
+            guard web.url == url, let tab = tabs.first(where: { $0.view === web }),
+                  var page = tab.saved.page, page.url == url else { return }
+            if let text = result as? String, let iconURL = URL(string: text),
+               WebsiteOrigin(iconURL) == WebsiteOrigin(url), page.iconURL != iconURL {
+                page.iconURL = iconURL
+                tab.saved.page = page
+                siteIcons.remember(iconURL, for: url)
+                objectWillChange.send()
+                save()
+            }
+            await siteIcons.load(for: page, in: web)
         }
     }
 

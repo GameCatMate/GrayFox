@@ -14,6 +14,8 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime,timezone
@@ -55,16 +57,49 @@ def write_jar(path, entries):
     os.replace(temporary, path)
 
 
-def prepare_upstream():
+def verify_image(source, target=None):
+    remaining = LOCK["size"]
+    digest = hashlib.sha256()
+    deadline = time.monotonic() + 600
+    while True:
+        block = source.read1(min(1024 * 1024, remaining + 1))
+        if time.monotonic() > deadline:
+            raise TimeoutError("Engine image transfer timed out")
+        if not block:
+            break
+        remaining -= len(block)
+        if remaining < 0:
+            raise ValueError("Engine image exceeds the pinned size")
+        digest.update(block)
+        if target is not None:
+            target.write(block)
+    if remaining or digest.hexdigest() != LOCK["sha256"]:
+        raise ValueError("Official DMG size or checksum does not match the pinned release")
+
+
+def download_image(url, image):
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise ValueError("Expected HTTPS for the engine image")
+    with urllib.request.urlopen(url, timeout=30) as source:
+        length = source.headers.get("Content-Length")
+        if length is not None and int(length) != LOCK["size"]:
+            raise ValueError("Unexpected engine image Content-Length")
+        with tempfile.TemporaryDirectory(dir=image.parent) as temp:
+            partial = Path(temp) / "engine.part"
+            with partial.open("xb") as target:
+                verify_image(source, target)
+            os.replace(partial, image)
+
+
+def prepare_upstream(url=None):
     base = CACHE / "upstream"
     base.mkdir(parents=True, exist_ok=True)
     image = base / ("firefox-" + LOCK["version"] + "-ru.dmg")
     if not image.exists():
-        with urllib.request.urlopen(LOCK["url"], timeout=90) as source, image.with_suffix(".part").open("wb") as target:
-            shutil.copyfileobj(source, target)
-        os.replace(image.with_suffix(".part"), image)
-    if hashlib.sha256(image.read_bytes()).hexdigest() != LOCK["sha256"]:
-        raise ValueError("Official DMG checksum does not match the pinned release")
+        download_image(url or LOCK["url"], image)
+    else:
+        with image.open("rb") as source:
+            verify_image(source)
     app = base / "Firefox.app"
     if not app.exists():
         mount = Path(tempfile.mkdtemp(prefix="mybro-firefox-dmg-"))

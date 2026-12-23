@@ -23,49 +23,17 @@ struct SiteIconTests {
     @MainActor private static func check(_ base: URL) async throws {
         let legacy = try JSONDecoder().decode(Page.self, from: Data("{\"title\":\"Legacy\",\"url\":\"https://example.org/path\"}".utf8))
         assert(legacy.iconURL == nil)
+        for value in ["http://127.0.0.1/icon", "http://[::1]/icon", "https://192.168.1.1/icon",
+                      "https://example.org:8443/icon", "https://other.invalid/icon"] {
+            let icon = URL(string: value)!
+            let external = Page(title: "External", url: legacy.url, iconURL: icon)
+            assert(!SiteIcons.sources(for: external).contains(icon))
+        }
         assert(SiteIcons.sources(for: legacy) == [URL(string: "https://example.org/favicon.ico")!])
         assert(SiteIcons.sources(for: Page(title: "File", url: URL(fileURLWithPath: "/tmp/icon"))).isEmpty)
         assert(SiteIcons.decode(Data("invalid".utf8)) == nil)
 
-        let icons = SiteIcons(isPrivate: true)
-        var updates = 0
-        let observation = icons.objectWillChange.sink { updates += 1 }
-        defer { withExtendedLifetime(observation) {} }
         let page = Page(title: "Restored tab", url: base.appending(path: "unopened-page"))
-        let sources = SiteIcons.sources(for: page)
-        async let first = icons.load(sources)
-        async let duplicate = icons.load(sources)
-        let loaded = await (first, duplicate)
-        assert(loaded.0 != nil && loaded.0 === loaded.1)
-        assert(icons.cached(sources) === loaded.0)
-        assert(updates > 0, "All visible icons must observe cache updates")
-        let (bytes, _) = try await URLSession.shared.data(from: base.appending(path: "counts"))
-        let counts = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
-        assert((counts["requests"] as! [String: Int])["/favicon.ico"] == 1)
-        assert(counts["cookies"] as? Bool == false)
-        let rejected = await icons.load([base.appending(path: "large"), base.appending(path: "invalid")])
-        assert(rejected == nil)
-        let fallback = await icons.load([base.appending(path: "invalid")] + sources)
-        assert(fallback === loaded.0)
-
-        var mirror = URLComponents(url: base, resolvingAgainstBaseURL: false)!
-        mirror.host = "localhost"
-        let alternate = mirror.url!
-        let missing = Page(title: "Previously missing", url: alternate.appending(path: "one"))
-        let shared = SiteIcons(isPrivate: true)
-        let missingImage = await shared.load(SiteIcons.sources(for: missing))
-        assert(missingImage == nil)
-        let custom = alternate.appending(path: "site-icon.png")
-        shared.remember(custom, for: alternate.appending(path: "two"))
-        assert(shared.candidates(for: missing).first == custom)
-        let recovered = await shared.load(shared.candidates(for: missing))
-        assert(recovered != nil && shared.cached(shared.candidates(for: missing)) === recovered)
-        let stale = Page(title: "Old icon", url: alternate.appending(path: "three"),
-                         iconURL: alternate.appending(path: "old-icon.ico"))
-        let updated = await shared.load(shared.candidates(for: stale))
-        assert(updated === recovered)
-        assert(shared.candidates(for: page) == SiteIcons.sources(for: page), "Origins must stay separate")
-
         let suite = "myBro.icons.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -89,10 +57,26 @@ struct SiteIconTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         assert(browser.active?.saved.page?.iconURL == base.appending(path: "site-icon.png"))
-        let discovered = await icons.load(SiteIcons.sources(for: browser.active!.saved.page!))
-        assert(discovered != nil && discovered !== loaded.0)
+        let icons = browser.siteIcons
+        let sources = icons.candidates(for: page)
+        while icons.cached(sources) == nil && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        assert(icons.cached(sources) != nil)
         assert(inactive.view == nil)
+        for path in ["large", "invalid", "redirect"] {
+            let probe = Page(title: path, url: base, iconURL: base.appending(path: path))
+            await icons.load(for: probe, in: web)
+            assert(icons.cached([probe.iconURL!]) == nil)
+        }
+        assert(icons.cached([base.appending(path: "favicon.ico")]) != nil)
+        let (bytes, _) = try await URLSession.shared.data(from: base.appending(path: "counts"))
+        let counts = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+        let requests = counts["requests"] as! [String: Int]
+        assert(requests["/redirect"] == 1 && requests["/blocked"] == nil)
+        assert(requests["/unopened-page"] == nil)
+        assert(counts["cookies"] as? Bool == false)
         window.contentView = nil
-        print("ICO/PNG decoding, request deduplication, cache, fallback, size limits, legacy tabs and WebKit icon discovery passed.")
+        print("WebKit icon discovery, cache, fallback, size, origin and redirect checks passed.")
     }
 }

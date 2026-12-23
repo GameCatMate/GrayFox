@@ -93,7 +93,7 @@ flowchart TD
 | [Sources/TabRestoreAppearance.swift](Sources/TabRestoreAppearance.swift) | Локальная анимация восстановленной вкладки. |
 | [Sources/BrowserTabKeyHandler.swift](Sources/BrowserTabKeyHandler.swift) | Обработка Control+Tab и изменения масштаба в пределах своего окна. |
 | [Sources/FullscreenWindowButtons.swift](Sources/FullscreenWindowButtons.swift) | Нативные системные кнопки в полноэкранном режиме; зелёная выходит из него. |
-| [Sources/TabAudio.swift](Sources/TabAudio.swift) | Отключение HTML-аудио/видео, обработка фреймов; приостановка Web Audio. |
+| [Sources/TabAudio.swift](Sources/TabAudio.swift) | Системная приостановка воспроизведения аудио и видео всей вкладки через WebKit. |
 
 ### Адрес, история, избранное и настройки
 
@@ -106,7 +106,7 @@ flowchart TD
 | [Sources/Bookmarks.swift](Sources/Bookmarks.swift) | Панель закладок, редактор закладки, отдельный менеджер с деревом папок. |
 | [Sources/BrowserPreferences.swift](Sources/BrowserPreferences.swift) | Ключи и допустимые значения настроек, темы, режимы панели закладок. |
 | [Sources/BrowserSettingsPage.swift](Sources/BrowserSettingsPage.swift) | Шесть разделов настроек, поиск по ним, действия очистки и сброса, выбор основного браузера. |
-| [Sources/SiteIcons.swift](Sources/SiteIcons.swift) | Общий по origin адрес значка, fallback `/favicon.ico`, дедупликация загрузок, ограничения размера, кеш и повторные попытки. |
+| [Sources/SiteIcons.swift](Sources/SiteIcons.swift) | Загрузка иконок с того же источника в открытой странице WebKit, без редиректов и cookies. Для неоткрытых вкладок используется кеш. |
 
 ### Загрузки, пароли и перенос
 

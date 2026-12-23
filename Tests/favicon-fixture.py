@@ -28,6 +28,11 @@ class Handler(BaseHTTPRequestHandler):
         global cookies_received
         counts[self.path] += 1
         cookies_received |= bool(self.headers.get("Cookie"))
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/blocked")
+            self.end_headers()
+            return
         body, content_type = {
             "/": (b'<title>Icon fixture</title><link rel="icon" type="image/svg+xml" href="/icon.svg">'
                    b'<link rel="icon" type="image/png" href="/site-icon.png"><h1>Icon fixture</h1>', "text/html"),

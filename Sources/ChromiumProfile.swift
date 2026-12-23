@@ -160,20 +160,60 @@ struct ChromiumProfile {
             .filter { files.fileExists(atPath: $0.path) }
     }
 
+    private final class HistoryBudget {
+        private let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        private var checkpoints = 10_000
+        private var remainingBytes = 32 * 1024 * 1024
+        private var remainingRows = 100_000
+
+        func shouldStop() -> Bool {
+            checkpoints -= 1
+            return checkpoints <= 0 || Task.isCancelled || ContinuousClock.now >= deadline
+        }
+
+        func consume(_ row: OpaquePointer?) throws {
+            remainingRows -= 1
+            for column in 0..<sqlite3_column_count(row) {
+                remainingBytes -= Int(sqlite3_column_bytes(row, column))
+            }
+            guard remainingRows >= 0, remainingBytes >= 0, !Task.isCancelled,
+                  ContinuousClock.now < deadline else { throw ProfileError.invalidHistory }
+        }
+    }
+
     private static func readHistory(_ url: URL) throws -> ([HistoryVisit], [DownloadItem]) {
         var db: OpaquePointer?
-        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
+        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+              let size = attributes.fileSize, size <= 256 * 1024 * 1024 else {
             throw ProfileError.invalidHistory
         }
-        let status = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil)
+        // macOS aliases /var to /private/var. Resolve only the directory, never History.
+        guard let directory = realpath(url.deletingLastPathComponent().path, nil) else {
+            throw ProfileError.invalidHistory
+        }
+        defer { free(directory) }
+        let path = String(cString: directory) + "/" + url.lastPathComponent
+        let status = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil)
         defer { sqlite3_close(db) }
         guard status == SQLITE_OK else { throw ProfileError.invalidHistory }
-        sqlite3_exec(db, "PRAGMA trusted_schema = OFF", nil, nil, nil)
+        let budget = HistoryBudget()
+        sqlite3_progress_handler(db, 5000, { pointer in
+            let budget = Unmanaged<HistoryBudget>.fromOpaque(pointer!).takeUnretainedValue()
+            return budget.shouldStop() ? 1 : 0
+        }, Unmanaged.passUnretained(budget).toOpaque())
+        defer {
+            sqlite3_progress_handler(db, 0, nil, nil)
+            withExtendedLifetime(budget) {}
+        }
+        sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024 * 1024)
+        guard sqlite3_exec(db, "PRAGMA trusted_schema = OFF", nil, nil, nil) == SQLITE_OK else {
+            throw ProfileError.invalidHistory
+        }
         sqlite3_busy_timeout(db, 1500)
 
         var visits: [HistoryVisit] = []
-        try rows(db, sql: """
+        try rows(db, budget: budget, limit: 100_000, sql: """
             SELECT urls.url, urls.title, visits.visit_time FROM visits
             JOIN urls ON urls.id = visits.url ORDER BY visits.visit_time DESC
             """) { row in
@@ -185,7 +225,13 @@ struct ChromiumProfile {
             }
 
         var downloads: [DownloadItem] = []
-        try? rows(db, sql: """
+        // Older profiles may lack download tables. Never swallow a budget interruption.
+        var tables = 0
+        try rows(db, budget: nil, limit: 2, sql: """
+            SELECT name FROM sqlite_master WHERE type='table' AND name IN ('downloads','downloads_url_chains')
+            """) { _ in tables += 1 }
+        guard tables == 2 else { return (visits, []) }
+        try rows(db, budget: budget, limit: 10_000, sql: """
             SELECT downloads.target_path, downloads.start_time, downloads.state, downloads_url_chains.url
             FROM downloads LEFT JOIN downloads_url_chains
             ON downloads_url_chains.id = downloads.id AND downloads_url_chains.chain_index = 0
@@ -202,13 +248,18 @@ struct ChromiumProfile {
         return (visits, downloads)
     }
 
-    private static func rows(_ db: OpaquePointer?, sql: String, handle: (OpaquePointer?) -> Void) throws {
+    private static func rows(_ db: OpaquePointer?, budget: HistoryBudget?, limit: Int, sql: String, handle: (OpaquePointer?) -> Void) throws {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { throw ProfileError.invalidHistory }
+        var count = 0
+        guard sqlite3_prepare_v2(db, sql + " LIMIT \(limit + 1)", -1, &statement, nil) == SQLITE_OK else { throw ProfileError.invalidHistory }
         defer { sqlite3_finalize(statement) }
         while true {
             switch sqlite3_step(statement) {
-            case SQLITE_ROW: handle(statement)
+            case SQLITE_ROW:
+                count += 1
+                guard count <= limit else { throw ProfileError.invalidHistory }
+                try budget?.consume(statement)
+                handle(statement)
             case SQLITE_DONE: return
             default: throw ProfileError.invalidHistory
             }

@@ -65,31 +65,72 @@ import WebKit
         defer { window.orderOut(nil) }
         web.loadHTMLString("<video id='video'></video><audio id='quiet' muted></audio><iframe srcdoc=\"<video id='nested'></video>\"></iframe>", baseURL: URL(string: "https://fixture.invalid"))
         try await wait(web, "document.getElementById('video') !== null && frames.length === 1 && frames[0].document.getElementById('nested') !== null")
-        try await wait(web, "typeof __myBroSetAudioMuted === 'function'")
-        _ = try await web.evaluateJavaScript("window.audioContext = new AudioContext(); audioContext.resume(); true")
-        try await wait(web, "audioContext.state === 'running'")
+        try await wait(web, "typeof __myBroSetAudioMuted === 'undefined'")
+        try await startSilentPlayback(web)
+        try await checkResumed(web, line: #line)
         browser.toggleMute(target)
-        try await wait(web, "audioContext.state === 'suspended'")
-        _ = try await web.evaluateJavaScript("audioContext.resume(); true")
-        try await wait(web, "audioContext.state === 'suspended'")
-        try await wait(web, "video.muted && quiet.muted && frames[0].document.getElementById('nested').muted")
-        _ = try await web.evaluateJavaScript("video.muted = false; const added = document.createElement('audio'); added.id = 'added'; document.body.append(added)")
-        try await wait(web, "video.muted && document.getElementById('added').muted")
+        assert(target.saved.muted == true && target.view === web)
+        try await checkSuspended(web, stage: "initial")
+        _ = try await web.evaluateJavaScript("""
+            window.__myBroSetAudioMuted = () => audioContext.resume();
+            __myBroSetAudioMuted(false);
+            video.muted = false;
+            video.play().catch(() => {});
+            frames[0].postMessage({myBroAudioMuted:false}, '*');
+            true
+            """)
+        try await Task.sleep(for: .milliseconds(200))
+        try await checkSuspended(web, stage: "page resume")
         browser.toggleMute(target)
-        try await wait(web, "audioContext.state === 'running'")
-        _ = try await web.evaluateJavaScript("audioContext.suspend(); true")
-        try await wait(web, "audioContext.state === 'suspended'")
+        try await checkResumed(web, line: #line)
         browser.toggleMute(target)
+        web.loadHTMLString("<video id='other'></video>", baseURL: URL(string: "https://fixture.invalid"))
+        try await wait(web, "document.getElementById('other') !== null")
+        try await startSilentPlayback(web)
+        try await Task.sleep(for: .milliseconds(200))
+        try await checkSuspended(web, stage: "reload")
         browser.toggleMute(target)
-        try await wait(web, "audioContext.state === 'suspended'")
-        _ = try await web.evaluateJavaScript("audioContext.close(); true")
-        try await wait(web, "!video.muted && quiet.muted && !document.getElementById('added').muted && !frames[0].document.getElementById('nested').muted")
-        browser.toggleMute(target)
-        web.loadHTMLString("<video id='video'></video>", baseURL: URL(string: "https://fixture.invalid"))
-        try await wait(web, "document.getElementById('video') !== null && video.muted")
-        browser.toggleMute(target)
-        try await wait(web, "!video.muted")
-        print("Tab actions: pinned/group boundaries, relative close, reopen, duplicate, lazy reload, legacy state and media mute across frames/reloads passed.")
+        try await checkResumed(web, line: #line)
+        print("Tab actions, native media suspension and reload passed.")
+    }
+
+    @MainActor static func startSilentPlayback(_ web: WKWebView) async throws {
+        _ = try await web.evaluateJavaScript("""
+            window.player = document.querySelector('video');
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            player.srcObject = canvas.captureStream(10);
+            setInterval(() => context.clearRect(0,0,1,1), 100);
+            player.play().catch(() => {});
+            window.audioContext = new AudioContext();
+            const source = audioContext.createBufferSource();
+            source.buffer = audioContext.createBuffer(1, 4096, audioContext.sampleRate);
+            source.loop = true;
+            source.connect(audioContext.destination);
+            source.start();
+            audioContext.resume();
+            true
+            """)
+    }
+
+    @MainActor static func checkResumed(_ web: WKWebView, line: Int) async throws {
+        _ = try await web.evaluateJavaScript("player.play().catch(() => {}); audioContext.resume(); true")
+        try await Task.sleep(for: .milliseconds(750))
+        let status = try await web.evaluateJavaScript("[player.paused, player.readyState, audioContext.state, audioContext.currentTime]")
+        let native = await web.requestMediaPlaybackState()
+        let playing = try await web.evaluateJavaScript("!player.paused && audioContext.state === 'running'") as! Bool
+        assert(playing, "line \(line) \(String(describing: status)) native=\(native.rawValue)")
+    }
+
+    @MainActor static func checkSuspended(_ web: WKWebView, stage: String) async throws {
+        try await Task.sleep(for: .milliseconds(300))
+        let before = try await web.evaluateJavaScript("audioContext.currentTime") as! Double
+        try await Task.sleep(for: .milliseconds(250))
+        let after = try await web.evaluateJavaScript("audioContext.currentTime") as! Double
+        let state = try await web.evaluateJavaScript("audioContext.state") as! String
+        let native = await web.requestMediaPlaybackState()
+        let paused = try await web.evaluateJavaScript("player.paused") as! Bool
+        assert(paused && before == after, "\(stage) Web Audio \(state) \(before) -> \(after), WebKit \(native.rawValue)")
     }
 
     @MainActor static func wait(_ web: WKWebView, _ expression: String) async throws {

@@ -35,6 +35,7 @@ struct ProfileTests {
         let bookmarks = #"{"roots":{"bookmark_bar":{"type":"folder","name":"Bar","children":[{"type":"folder","name":"Nested","children":[{"type":"url","name":"Example","url":"https://example.org/"}]}]}}}"#
         try Data(bookmarks.utf8).write(to: folder.appending(path: "Bookmarks"))
         try testHistory(at: folder.appending(path: "History"))
+        try testHistoryLimits(in: directory.appending(path: "limited"))
         try session().write(to: folder.appending(path: "Sessions/Session_200"))
 
         let vivaldi = try ChromiumProfile.read(directory: directory, source: .vivaldi)
@@ -130,6 +131,36 @@ struct ProfileTests {
             INSERT INTO downloads_url_chains VALUES(7,0,'https://example.org/sample.pdf?tracking=test');
             """, nil, nil, nil)
         guard output == SQLITE_OK else { throw ProfileError.invalidHistory }
+    }
+
+    private static func testHistoryLimits(in folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appending(path: "History")
+        try testHistory(at: file)
+        try Data(#"{"roots":{}}"#.utf8).write(to: folder.appending(path: "Bookmarks"))
+        func checkSkipped() throws {
+            let result = try ChromiumProfile.read(directory: folder, source: .chromium, readSavedTabs: false)
+            assert(result.skipped.contains("история"))
+            assert(result.contents.browser.history.isEmpty && result.contents.downloads.isEmpty)
+        }
+        func modify(_ sql: String) throws {
+            var db: OpaquePointer?
+            guard sqlite3_open(file.path, &db) == SQLITE_OK else { throw ProfileError.invalidHistory }
+            defer { sqlite3_close(db) }
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw ProfileError.invalidHistory }
+        }
+        try modify("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000) INSERT INTO visits SELECT 1,i FROM n")
+        try checkSkipped()
+        try modify("DELETE FROM visits; WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001) INSERT INTO downloads SELECT i,'x',i,1 FROM n")
+        try checkSkipped()
+        try modify("DELETE FROM downloads")
+        try modify("DROP TABLE visits; CREATE VIEW visits AS WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000000) SELECT 1 AS url, max(i) AS visit_time FROM n")
+        try checkSkipped()
+        try modify("DROP VIEW visits; CREATE TABLE visits(url INTEGER, visit_time INTEGER)")
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 300 * 1024 * 1024)
+        try handle.close()
+        try checkSkipped()
     }
 
     private static func little(_ value: Int, length: Int = 4) -> Data {

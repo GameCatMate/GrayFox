@@ -15,23 +15,6 @@ xcrun metal --version >/dev/null
 python3 -c 'import socks, httplib2'
 
 checkout=$(sh "$root/Chromium/prepare.sh")
-# Use the project toolchain without installing esbuild globally.
-python3 - "$checkout/build.sh" <<'PY'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-text = path.read_text()
-old = "/opt/homebrew/bin/esbuild --version"
-new = "esbuild --version"
-if old in text:
-    if text.count(old) != 1:
-        raise SystemExit("Unexpected number of esbuild paths in the upstream build")
-    path.write_text(text.replace(old, new))
-elif new not in text:
-    raise SystemExit("Unexpected esbuild lookup in the upstream build")
-PY
-
 cd "$checkout"
 MACOS_AD_HOC_SIGNING=1 bash build.sh arm64
 app="$checkout/build/src/out/Default/Chromium.app"

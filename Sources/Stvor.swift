@@ -986,7 +986,7 @@ struct BrowserView: View {
         Button("Обновить все открытые вкладки") { browser.reloadAll() }
         Button("Дублировать") { browser.duplicate(tab) }
         Button(tab.saved.pinned ? "Открепить вкладку" : "Закрепить вкладку") { browser.togglePin(tab) }
-        Button(tab.saved.muted == true ? "Включить звук на вкладке" : "Отключить звук на вкладке") {
+        Button(tab.saved.muted == true ? "Разрешить воспроизведение на вкладке" : "Приостановить аудио и видео на вкладке") {
             browser.toggleMute(tab)
         }
         Divider()
