@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 import WebKit
 
@@ -113,7 +114,12 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published private(set) var reopenedTabID: UUID?
     @Published var pendingLogin: SavedLogin?
     @Published var passwordError: String?
-    @Published var migrationStatus: String?
+    @Published var pendingImport: BrowserMigration.Inputs?
+
+    func stageImport(_ arguments: [String]) {
+        guard !isPrivate else { return }
+        pendingImport = try? BrowserMigration.Inputs.launchArguments(arguments)
+    }
 
     var passwordAutofill: Bool { defaults.object(forKey: PasswordForms.autofillKey) as? Bool ?? true }
     private let defaults: UserDefaults
@@ -575,7 +581,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         updateMinimumFont()
     }
 
-    func exportProfile() throws -> ProfileContents {
+    func exportProfile() async throws -> ProfileContents {
         guard !isPrivate else { throw ProfileError.invalidFile }
         save()
         var preferences: [String: String] = [:]
@@ -588,12 +594,20 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         for key in Self.profileToggleKeys {
             if let value = defaults.object(forKey: key) as? Bool { preferences[key] = String(value) }
         }
-        return ProfileContents(browser: data, passwords: try passwordVault.entries(),
+        let passwords = try await ProfileArchive.authorizedPasswords(authorize: {
+            let context = LAContext()
+            defer { context.invalidate() }
+            context.touchIDAuthenticationAllowableReuseDuration = 0
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication,
+                localizedReason: "Подтвердите экспорт сохранённых паролей myBro")
+        }, read: passwordVault.entries)
+        return ProfileContents(browser: data, passwords: passwords,
                                downloads: downloads.items, preferences: preferences)
     }
 
     func importProfile(_ profile: ProfileContents) throws -> ProfileImportResult {
         guard !isPrivate else { throw ProfileError.invalidFile }
+        try profile.validateSize()
         let passwords = try passwordVault.merge(profile.passwords)
         save()
         let count = tabs.count

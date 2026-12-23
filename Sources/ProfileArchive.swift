@@ -4,6 +4,7 @@ import Foundation
 import Security
 
 enum ProfileError: LocalizedError {
+    case exportDenied
     case invalidFile
     case tooLarge
     case invalidPassphrase
@@ -14,6 +15,7 @@ enum ProfileError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .exportDenied: "Экспорт паролей не подтверждён."
         case .invalidFile: "Формат файла не поддерживается или файл повреждён."
         case .tooLarge: "Файл превышает допустимый размер."
         case .invalidPassphrase: "Введите одинаковую парольную фразу длиной от 12 символов."
@@ -32,12 +34,101 @@ struct ProfileContents: Codable {
     var preferences: [String: String] = [:]
 }
 
+private struct ProfileBudget {
+    var tabs, closed, groups, history, folders, bookmarks, downloads, passwords: Int
+
+    func check() throws {
+        guard tabs <= 1_000, closed <= 100, groups <= 1_000, history <= 100_000,
+              folders <= 10_000, folders + bookmarks <= 50_000, downloads <= 10_000,
+              passwords <= 100_000,
+              tabs + closed + groups + history + folders + bookmarks + downloads + passwords <= 200_000
+        else { throw ProfileError.tooLarge }
+    }
+}
+
+extension ProfileContents {
+    func validateSize() throws {
+        let folders = browser.bookmarkFolders ?? []
+        try ProfileBudget(tabs: browser.tabs.count, closed: browser.closed.count,
+                          groups: browser.groups.count, history: browser.history.count, folders: folders.count,
+                          bookmarks: folders.reduce(browser.bookmarks.count) { $0 + $1.pages.count },
+                          downloads: downloads.count, passwords: passwords.count).check()
+    }
+}
+
+// Inspect unkeyed counts before decoding any visits, logins, pages or folder objects.
+private struct ArchiveCounts: Decodable {
+    enum Field: String, CodingKey {
+        case browser, tabs, closed, groups, history, bookmarkFolders, bookmarks, pages, downloads, passwords
+    }
+
+    init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: Field.self)
+        let browser = try root.nestedContainer(keyedBy: Field.self, forKey: .browser)
+        func count(_ container: KeyedDecodingContainer<Field>, _ key: Field) throws -> Int {
+            guard let count = try container.nestedUnkeyedContainer(forKey: key).count else {
+                throw ProfileError.invalidFile
+            }
+            return count
+        }
+        var budget = try ProfileBudget(tabs: count(browser, .tabs), closed: count(browser, .closed),
+            groups: count(browser, .groups), history: count(browser, .history), folders: 0,
+            bookmarks: count(browser, .bookmarks), downloads: count(root, .downloads),
+            passwords: count(root, .passwords))
+        try budget.check()
+        guard browser.contains(.bookmarkFolders), try !browser.decodeNil(forKey: .bookmarkFolders) else { return }
+        var folders = try browser.nestedUnkeyedContainer(forKey: .bookmarkFolders)
+        guard let total = folders.count else { throw ProfileError.invalidFile }
+        budget.folders = total
+        try budget.check()
+        while !folders.isAtEnd {
+            let folder = try folders.nestedContainer(keyedBy: Field.self)
+            budget.bookmarks += try count(folder, .pages)
+            try budget.check()
+        }
+    }
+}
+
 enum ProfileArchive {
+    @MainActor static func authorizedPasswords(authorize: () async throws -> Bool,
+                                               read: () throws -> [SavedLogin]) async throws -> [SavedLogin] {
+        guard try await authorize() else { throw ProfileError.exportDenied }
+        try Task.checkCancellation()
+        return try read()
+    }
+
+    private static func preflight(_ payload: Data) throws {
+        // Only UTF-8 is emitted. Bound the JSON parser even for unknown or duplicate keys.
+        var depth = 0, items = 0, length = 0
+        var quoted = false, escaped = false
+        for byte in payload {
+            guard byte != 0 else { throw ProfileError.invalidFile }
+            if quoted {
+                length += 1
+                guard length <= 1_048_577 else { throw ProfileError.tooLarge }
+                if escaped { escaped = false }
+                else if byte == 92 { escaped = true }
+                else if byte == 34 { quoted = false }
+                continue
+            }
+            switch byte {
+            case 34: quoted = true; length = 0
+            case 91, 123: depth += 1; items += 1
+            case 93, 125: depth -= 1
+            case 44: items += 1
+            default: continue
+            }
+            guard depth >= 0, depth <= 64, items <= 2_000_000 else { throw ProfileError.tooLarge }
+        }
+        guard !quoted, depth == 0 else { throw ProfileError.invalidFile }
+    }
+
     private static let header = Data("MYBROPF1".utf8)
     private static let saltSize = 16
     static let fileLimit = 128 * 1024 * 1024
 
     static func encode(_ profile: ProfileContents, passphrase: String) throws -> Data {
+        try profile.validateSize()
         guard passphrase.count >= 12 else { throw ProfileError.invalidPassphrase }
         var salt = Data(count: saltSize)
         let status = salt.withUnsafeMutableBytes {
@@ -47,6 +138,7 @@ enum ProfileArchive {
         let prefix = header + salt
         let payload = try JSONEncoder().encode(profile)
         guard payload.count <= fileLimit - prefix.count - 28 else { throw ProfileError.tooLarge }
+        try preflight(payload)
         let key = try derive(passphrase, salt: salt)
         guard let sealed = try AES.GCM.seal(payload, using: key, authenticating: prefix).combined else {
             throw ProfileError.authentication
@@ -64,7 +156,14 @@ enum ProfileArchive {
         guard let payload = try? AES.GCM.open(sealed, using: key, authenticating: prefix) else {
             throw ProfileError.authentication
         }
-        return try JSONDecoder().decode(ProfileContents.self, from: payload)
+        return try decodePayload(payload)
+    }
+
+    static func decodePayload(_ payload: Data) throws -> ProfileContents {
+        try preflight(payload)
+        let decoder = JSONDecoder()
+        _ = try decoder.decode(ArchiveCounts.self, from: payload)
+        return try decoder.decode(ProfileContents.self, from: payload)
     }
 
     static func read(_ file: URL, limit: Int) throws -> Data {

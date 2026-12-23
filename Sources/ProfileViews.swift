@@ -131,12 +131,20 @@ struct ProfileTransferView: View {
     @State private var tabsFile: URL?
     @State private var passwordsFile: URL?
     @State private var preview: BrowserMigration?
-    @State private var useAutofill = true
+    @State private var useAutofill: Bool
     @State private var operation: ArchiveOperation?
     @State private var passphrase = ""
     @State private var confirmation = ""
     @State private var status: String?
     @State private var working = false
+
+    init(browser: Browser, request: BrowserMigration.Inputs? = nil) {
+        self.browser = browser
+        _useAutofill = State(initialValue: browser.passwordAutofill)
+        _source = State(initialValue: request?.source ?? .vivaldi)
+        _profileFolder = State(initialValue: request?.directory)
+        _passwordsFile = State(initialValue: request?.passwordsFile)
+    }
 
     private enum ArchiveOperation: Identifiable {
         case export
@@ -192,11 +200,9 @@ struct ProfileTransferView: View {
             .disabled(working)
             if working { ProgressView().controlSize(.small) }
             if let status { Text(status).textSelection(.enabled) }
-            else if let status = browser.migrationStatus { Text(status).textSelection(.enabled) }
         }
         .padding(16)
         .frame(maxWidth: 700, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { useAutofill = browser.passwordAutofill }
         .onChange(of: source) {
             profileFolder = nil
             tabsFile = nil
@@ -244,7 +250,7 @@ struct ProfileTransferView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                 if let file = selection.wrappedValue {
-                    Text(file.lastPathComponent).foregroundStyle(.secondary).lineLimit(1)
+                    Text(file.path).foregroundStyle(.secondary).textSelection(.enabled).help(file.path)
                 }
             }
             Spacer()
@@ -300,7 +306,7 @@ struct ProfileTransferView: View {
 
     private func commitImport() {
         guard var migration = preview else { return }
-        if !migration.contents.passwords.isEmpty {
+        if !migration.contents.passwords.isEmpty, useAutofill != browser.passwordAutofill {
             migration.contents.preferences[PasswordForms.autofillKey] = String(useAutofill)
         }
         run {
@@ -344,7 +350,7 @@ struct ProfileTransferView: View {
         panel.begin { response in
             guard response == .OK, let file = panel.url else { return }
             run {
-                let profile = try browser.exportProfile()
+                let profile = try await browser.exportProfile()
                 try await Task.detached {
                     try ProfileArchive.encode(profile, passphrase: passphrase).write(to: file, options: .atomic)
                 }.value

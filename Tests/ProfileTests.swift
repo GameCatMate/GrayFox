@@ -5,7 +5,7 @@ import WebKit
 
 @main
 struct ProfileTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         _ = NSApplication.shared
         let origin = WebsiteOrigin(URL(string: "https://Example.org:443/login")!)!
         let anotherPort = WebsiteOrigin(URL(string: "https://example.org:8443/")!)!
@@ -92,7 +92,61 @@ struct ProfileTests {
         let noLaunch = try BrowserMigration.Inputs.launchArguments(["myBro"])
         assert(noLaunch == nil)
 
+        var prompts = 0, reads = 0
+        for approved in [false, true, false, true] {
+            let entries = try? await ProfileArchive.authorizedPasswords(
+                authorize: { prompts += 1; return approved },
+                read: { reads += 1; return [login] })
+            assert(approved ? entries == [login] : entries == nil)
+        }
+        assert(prompts == 4 && reads == 2)
+        let suite = "org.grayfox.fixture." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: PasswordForms.autofillKey)
+        let browser = Browser(defaults: defaults, downloadsDirectory: directory)
+        browser.stageImport(["myBro", "--mybro-import", "Vivaldi", folder.path, passwordsFile.path])
+        assert(browser.pendingImport?.passwordsFile == passwordsFile)
+        assert(!browser.passwordAutofill && browser.data.bookmarks.isEmpty)
+        assert(browser.data.history.isEmpty && browser.downloads.items.isEmpty)
         var payload = vivaldi.contents
+        var oversized = ProfileContents()
+        oversized.browser.bookmarkFolders = (0...10000).map { BookmarkFolder(name: "Folder \($0)") }
+        func mustReject(_ operation: () throws -> Void) throws {
+            do {
+                try operation()
+                throw ProfileError.invalidFile
+            } catch ProfileError.tooLarge {}
+        }
+        try mustReject { _ = try ProfileArchive.decodePayload(JSONEncoder().encode(oversized)) }
+        try mustReject { _ = try browser.importProfile(oversized) }
+        assert(browser.bookmarkFolders.isEmpty && defaults.data(forKey: "browser-state") == nil)
+        // Invalid elements must never be decoded once the combined count exceeds the budget.
+        let placeholders = Array(repeating: 0, count: 100_000)
+        let raw = try JSONSerialization.data(withJSONObject: [
+            "browser": ["history": placeholders, "groups": ["group"], "bookmarks": [], "tabs": [], "closed": []],
+            "passwords": placeholders, "downloads": []
+        ])
+        try mustReject { _ = try ProfileArchive.decodePayload(raw) }
+        let deep = String(repeating: "[", count: 65) + String(repeating: "]", count: 65)
+        try mustReject { _ = try ProfileArchive.decodePayload(Data(deep.utf8)) }
+        for size in [2_500, 5_000, 10_000] {
+            var sample = BrowserData(), merged = BrowserData()
+            sample.bookmarkFolders = Array(oversized.browser.bookmarkFolders!.prefix(size))
+            let start = ContinuousClock.now
+            _ = ProfileImportResult.merge(sample, into: &merged)
+            print("Merged \(size) folders in \(start.duration(to: .now))")
+            assert(merged.bookmarkFolders?.count == size)
+        }
+        var folded = BrowserData()
+        let a = BookmarkFolder(name: "Parent")
+        let b = BookmarkFolder(name: "Elsewhere")
+        folded.bookmarkFolders = [a, b, BookmarkFolder(name: "Same", parentID: a.id),
+                                  BookmarkFolder(name: "same", parentID: a.id),
+                                  BookmarkFolder(name: "Same", parentID: b.id)]
+        var target = BrowserData()
+        _ = ProfileImportResult.merge(folded, into: &target)
+        assert(target.bookmarkFolders?.count == 4)
         payload.passwords = [login]
         payload.preferences = ["address-search-engine": "DuckDuckGo"]
         let phrase = "only a synthetic test phrase"

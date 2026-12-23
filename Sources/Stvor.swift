@@ -9,9 +9,7 @@ struct MyBroApp: App {
     init() {
         let browser = Browser()
         _browser = StateObject(wrappedValue: browser)
-        if CommandLine.arguments.contains("--mybro-import") {
-            Task { await Self.importAtLaunch(into: browser) }
-        }
+        browser.stageImport(CommandLine.arguments)
     }
 
     var body: some Scene {
@@ -39,24 +37,6 @@ struct MyBroApp: App {
         .defaultSize(width: 1060, height: 720)
         .windowStyle(.hiddenTitleBar)
         .commands { BrowserCommands() }
-    }
-
-    @MainActor private static func importAtLaunch(into browser: Browser) async {
-        do {
-            guard let inputs = try BrowserMigration.Inputs.launchArguments(CommandLine.arguments) else { return }
-            browser.show(.profile)
-            browser.migrationStatus = "Перенос данных…"
-            var report = try await Task.detached { try BrowserMigration.inspect(inputs) }.value
-            report.contents.preferences[PasswordForms.autofillKey] = "true"
-            let result = try browser.importProfile(report.contents)
-            let message = ([result.message] + report.warnings).joined(separator: " ")
-            UserDefaults.standard.set(message, forKey: "last-profile-import-report")
-            browser.migrationStatus = message
-        } catch {
-            let message = "Импорт не завершён. " + error.localizedDescription
-            UserDefaults.standard.set(message, forKey: "last-profile-import-report")
-            browser.migrationStatus = message
-        }
     }
 }
 
@@ -294,6 +274,15 @@ struct BrowserView: View {
         }
         .onChange(of: isAddressFocused) {
             if !isAddressFocused { editingAddress = false }
+        }
+        .sheet(item: $browser.pendingImport) { request in
+            VStack(alignment: .trailing) {
+                ProfileTransferView(browser: browser, request: request)
+                Button("Закрыть") { browser.pendingImport = nil }
+                    .keyboardShortcut(.cancelAction)
+                    .padding([.bottom, .trailing])
+            }
+            .frame(width: 640, height: 560)
         }
         .sheet(isPresented: $showsNotes) { notesSheet }
         .alert("Сохранить пароль?", isPresented: Binding(

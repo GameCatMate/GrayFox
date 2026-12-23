@@ -142,13 +142,22 @@ async function showDownloads(){
  function reload(){clearTimeout(pending);pending=setTimeout(()=>run(render)(),80);}
  list.addView(observer);window.addEventListener("unload",()=>{list.removeView(observer);clearTimeout(pending);},{once:true});
  const key=d=>new Date(d.startTime).toISOString().slice(0,7);
- async function render(){rows=(await list.getAll()).sort((a,b)=>b.startTime-a.startTime);side.querySelectorAll(".month,.download-tools").forEach(x=>x.remove());
+ async function render(){
+  const imported=privateMode?[]:(await lib.importedDownloads()).map(d=>({
+   imported:true,startTime:new Date(d.startTime),succeeded:d.succeeded,source:{url:d.url}
+  }));
+  rows=[...await list.getAll(),...imported].sort((a,b)=>b.startTime-a.startTime);side.querySelectorAll(".month,.download-tools").forEach(x=>x.remove());
   for(const m of [...new Set(rows.map(key))]){const label=new Intl.DateTimeFormat("ru",{month:"long",year:"numeric"}).format(new Date(m+"-01"));side.append(button(label,()=>{month=m;render();},"month "+(month===m?"active":"")));}
-  const tools=el("div","","download-tools");tools.append(el("hr"),button("Открыть папку",lib.downloadFolder),button(hide?"Показать загруженные":"Скрыть загруженные",()=>{hide=!hide;render();}),button("Очистить список",async()=>{await list.removeFinished();await render();}));side.append(tools);
+  const tools=el("div","","download-tools");tools.append(el("hr"),button("Открыть папку",lib.downloadFolder),button(hide?"Показать загруженные":"Скрыть загруженные",()=>{hide=!hide;render();}),button("Очистить список",async()=>{await list.removeFinished();if(!privateMode)await lib.clearImportedDownloads();await render();}));side.append(tools);
   body.replaceChildren();const c=card(month?new Intl.DateTimeFormat("ru",{month:"long",year:"numeric"}).format(new Date(month+"-01")):"Загрузки",body);let last="",shown=0;
-  for(const d of rows){const path=d.target.path,name=path.split("/").pop();if((month&&key(d)!==month)||(hide&&d.succeeded)||!(name+" "+d.source.url).toLowerCase().includes(q.value.toLowerCase()))continue;shown++;
+  for(const d of rows){const path=d.target?.path,name=d.imported?new URL(d.source.url).pathname.split("/").pop()||"Загрузка":path.split("/").pop();if((month&&key(d)!==month)||(hide&&d.succeeded)||!(name+" "+d.source.url).toLowerCase().includes(q.value.toLowerCase()))continue;shown++;
    const date=day(d.startTime);if(date!==last){c.append(el("div",date,"download-day"));last=date;}
    const row=el("div","","row"),icon=el("img","","file-icon"),text=el("div","","grow");icon.alt="";icon.src="moz-icon://"+encodeURIComponent(name)+"?size=32";
+   if(d.imported){
+    text.append(el("div",name,"name"),el("div",d.source.url,"subtitle"),
+     el("div",d.succeeded?"История myBro · Загружено":"История myBro · Не завершено","subtitle"));
+    row.append(icon,text);c.append(row);continue;
+   }
    const line=el("div","","name"),nameButton=button(name,()=>d.succeeded?d.launch():undefined);line.append(nameButton,el("small",bytes(d.totalBytes||d.currentBytes)));text.append(line,el("div",d.source.url,"subtitle"));
    if(!d.stopped){const progress=el("progress");progress.max=d.totalBytes||1;progress.value=d.currentBytes;text.append(progress);text.append(el("div",bytes(d.currentBytes)+" из "+bytes(d.totalBytes),"subtitle"));}
    else if(d.error)text.append(el("div","Ошибка загрузки","subtitle"));else if(d.canceled)text.append(el("div","Загрузка отменена","subtitle"));else if(!d.target.exists)text.append(el("div","Файл удалён","subtitle"));
@@ -162,7 +171,7 @@ function showSettings(){location.replace("about:preferences#grayfox");}
 async function showProfile(){
  const c=card("Мой профиль");c.append(el("p","Данные GrayFox хранятся в текущем профиле. Старый myBro остаётся отдельным приложением."));c.append(button("Профили GrayFox",()=>app.nativePage("about:profiles"),"link"),button("Расширения",()=>app.nativePage("about:addons"),"link"),button("Пароли",()=>app.nativePage("about:logins"),"link"));
  c.append(el("h3","Перенос профиля"),el("p","Архив GrayFox зашифрован парольной фразой. В него входят вкладки и группы, история, закладки, сохранённые пароли и настройки оформления. Экспорт требует подтверждения личности в системе. Разрешения сайтов и настройки безопасности остаются на устройстве. Cookies, расширения и файлы загрузок в этот переносимый архив не входят.","muted"));
- c.append(button("Экспортировать зашифрованный профиль…",()=>edit("Защитите архив",[["phrase","Парольная фраза от 12 символов","","password"],["confirm","Повторите фразу","","password"]],async v=>{if(v.phrase!==v.confirm)throw new Error("Фразы не совпадают");const file=await lib.chooseFile(owner,"Экспорт профиля",true);if(!file)return;const archive=await lib.encrypt(await lib.exportProfile(owner),v.phrase);await IOUtils.write(file.path,archive,{mode:"overwrite",permissions:0o600});notice.textContent="Профиль экспортирован";}),"link"));
+ c.append(button("Экспортировать зашифрованный профиль…",()=>edit("Защитите архив",[["phrase","Парольная фраза от 12 символов","","password"],["confirm","Повторите фразу","","password"]],async v=>{if(v.phrase!==v.confirm)throw new Error("Фразы не совпадают");const file=await lib.chooseFile(owner,"Экспорт профиля в новый файл",true);if(!file)return;if(file.exists())throw new Error("Выберите новое имя файла. Архивы сохраняются без перезаписи.");const archive=await lib.encrypt(await lib.exportProfile(owner),v.phrase);await lib.saveArchive(file.path,archive);notice.textContent="Профиль экспортирован";}),"link"));
  c.append(button("Импортировать профиль…",async()=>{const file=await lib.chooseFile(owner,"Импорт профиля");if(!file)return;const stat=await IOUtils.stat(file.path);if(stat.size>128*1024*1024)throw new Error("Архив больше 128 МиБ");await edit("Открыть архив",[["phrase","Парольная фраза","","password"]],async v=>{const data=await lib.decrypt(await IOUtils.read(file.path,{maxBytes:128*1024*1024+1}),v.phrase);const result=await lib.importProfile(data,owner);notice.textContent=`Импортировано: ${result.tabs} вкладок, ${result.passwords} паролей`;});},"link"));
  c.append(el("h3","Импорт из других браузеров"),button("Открыть импорт данных…",()=>ChromeUtils.importESModule("moz-src:///browser/components/migration/MigrationUtils.sys.mjs").MigrationUtils.showMigrationWizard(owner,{}),"link"),el("p","Для прежнего myBro предусмотрен локальный перенос Firefox/migrate.py. Источники Vivaldi и Яндекс, не распознанные штатным импортом, можно перенести через сохранённую старую версию myBro.","muted"));
 }

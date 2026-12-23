@@ -79,3 +79,22 @@ test("a closed browser window cannot start applying an archive",async()=>{
   await assert.rejects(lib.importProfile(profile(),{...win,closed:true}),/прерван/);
   assert.deepEqual(writes,[]);
 });
+
+test("legacy download history never registers a live download or retains a path",async()=>{
+  const live=[];
+  modules.Downloads.getList=()=>({add:d=>live.push(d)});
+  modules.Downloads.createDownload=d=>({...d,refresh(){}});
+  let saved=[];
+  globalThis.IOUtils={exists:()=>saved.length>0,readJSON:()=>saved,writeJSON:(_,rows)=>{saved=rows;}};
+  const downloads=[{complete:{}},{failed:{}}].map((state,i)=>({state,startedAt:i,
+    destination:"file:///fixture/hidden.txt",sourceURL:"https://example.invalid/item.txt?private"}));
+  const result=await lib.importProfile({browser:{groups:[],tabs:[]},downloads},win);
+  assert.deepEqual(live,[]);
+  assert.equal(result.downloads,2);
+  const rows=await lib.importedDownloads();
+  assert.equal(rows.length,2);
+  assert.equal(rows[0].url,"https://example.invalid/item.txt");
+  assert.doesNotMatch(JSON.stringify(saved),/fixture|hidden|private/);
+  await lib.clearImportedDownloads();
+  assert.deepEqual(await lib.importedDownloads(),[]);
+});

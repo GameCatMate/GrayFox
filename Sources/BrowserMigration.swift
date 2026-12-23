@@ -1,7 +1,8 @@
 import Foundation
 
 struct BrowserMigration {
-    struct Inputs {
+    struct Inputs: Identifiable {
+        let id = UUID()
         var source: ChromiumProfile.Source
         var directory: URL?
         var tabsFile: URL?

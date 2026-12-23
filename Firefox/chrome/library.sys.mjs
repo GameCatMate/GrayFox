@@ -43,6 +43,9 @@ export async function sanitizeBrowsingData(items,options){
  const {Sanitizer}=ChromeUtils.importESModule("resource:///modules/Sanitizer.sys.mjs");
  const range=options.ignoreTimespan===false?(options.range||Sanitizer.getClearRange()):null;
  await Sanitizer.sanitize(items,{...options,range});
+ if(items.some(item=>["downloads","browsingHistoryAndDownloads"].includes(item))){
+  await clearImportedDownloads(range);
+ }
  if(items.includes("history")||items.includes("browsingHistoryAndDownloads")){
   await updateOverflow(rows=>range?rows.filter(v=>v.date*1000<range[0]||v.date*1000>range[1]):[]);
  }
@@ -55,6 +58,20 @@ export async function chooseFile(window,title,save=false,extension="mybroprofile
  picker.defaultExtension=extension;picker.defaultString="GrayFox."+extension;
  const result=await new Promise(resolve=>picker.open(resolve));
  return [Ci.nsIFilePicker.returnOK,Ci.nsIFilePicker.returnReplace].includes(result)?picker.file:null;
+}
+export async function saveArchive(path,bytes){
+ const {NetUtil}=ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
+ const file=Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+ file.initWithPath(path);
+ const input=Cc["@mozilla.org/io/arraybuffer-input-stream;1"].createInstance(Ci.nsIArrayBufferInputStream);
+ input.setData(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const output=Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+ // PR_WRONLY | PR_CREATE_FILE | PR_EXCL. Never reopen the path after creation.
+ output.init(file,0x02|0x08|0x80,0o600,0);
+ try{
+  await new Promise((resolve,reject)=>NetUtil.asyncCopy(input,output,status=>
+   Components.isSuccessCode(status)?resolve():reject(new Error("Не удалось сохранить архив"))));
+ }catch(error){output.close();throw error;}
 }
 export function openFolder(path){const file=Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);file.initWithPath(path);file.reveal();}
 export async function downloadFolder(){const path=await Downloads.getPreferredDownloadsDirectory();const file=Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);file.initWithPath(path);file.launch();}
@@ -218,6 +235,7 @@ function requireOpen(window){
 }
 export async function importPasswords(entries,window){
  if(!Array.isArray(entries)||entries.length>100000)throw new Error("Некорректный список паролей");
+ if(!entries.length)return 0;
  const existing=await Services.logins.getAllLogins(),seen=new Set(existing.map(l=>l.origin+"\n"+l.username));let added=0;
  for(const entry of entries){
   requireOpen(window);
@@ -343,11 +361,44 @@ export async function importLegacy(data,window,{replaceSession=false,skipHistory
  window.myBro.write("groups",model);
  const state={tabs,selected:Math.max(1,Math.min(tabs.length,(browser.selected||0)+1)),_closedTabs:(browser.closed||[]).map((t,i)=>({state:tabState(t),title:String(t.page?.title||"Новая вкладка"),pos:t.closedIndex||0,closedAt:(t.closedAt+978307200)*1000,closedId:i+1})).filter(t=>t.state&&Number.isFinite(t.closedAt))};
  SS.setWindowState(window,JSON.stringify({windows:[state]}),replaceSession);
- let downloads=0;const list=await Downloads.getList(Downloads.PUBLIC);
- for(const item of data.downloads||[]){requireOpen(window);try{
-  const target=new URL(item.destination);if(target.protocol!=="file:"||!item.sourceURL)continue;
-  const path=decodeURIComponent(target.pathname),source=webURL(item.sourceURL),complete=!!item.state?.complete;
-  const download=await Downloads.createDownload({source,target:path,startTime:new Date((item.startedAt+978307200)*1000),succeeded:complete,canceled:!complete,totalBytes:0});await download.refresh();await list.add(download);downloads++;
- }catch{console.warn("myBro download metadata skipped");}}
+ requireOpen(window);
+ const downloads=await importDownloadHistory(data.downloads||[]);
  return {tabs:tabs.length,groups:browser.groups.length,passwords,history:historyCount,bookmarks:bookmarkCount,downloads};
+}
+
+// Imported rows are display-only. Never pass archive paths to the native download list.
+const importedPath=PathUtils.join(PathUtils.profileDir,"mybro-imported-downloads.json");
+let downloadQueue=Promise.resolve();
+async function readImported(){
+ return await IOUtils.exists(importedPath)?IOUtils.readJSON(importedPath,{maxBytes:32*1024*1024}):[];
+}
+export async function importedDownloads(){
+ await downloadQueue;
+ return readImported();
+}
+function updateImported(change){
+ const operation=downloadQueue.then(async()=>{
+  const rows=change(await readImported());
+  await IOUtils.writeJSON(importedPath,rows,{tmpPath:importedPath+".tmp",permissions:0o600});
+ });
+ downloadQueue=operation.catch(()=>{});
+ return operation;
+}
+export function clearImportedDownloads(range=null){
+ return updateImported(rows=>range?rows.filter(d=>d.startTime*1000<range[0]||d.startTime*1000>range[1]):[]);
+}
+async function importDownloadHistory(items){
+ const records=[];
+ for(const item of items){
+  if(!Number.isFinite(item?.startedAt))continue;
+  const startTime=new Date((item.startedAt+978307200)*1000).getTime();
+  if(!Number.isFinite(startTime)||startTime<0||startTime>=Date.UTC(10000,0))continue;
+  let source;
+  try{source=new URL(webURL(item.sourceURL));}catch{continue;}
+  source.search=source.hash="";
+  if(source.href.length>2048)continue;
+  records.push({url:source.href,startTime,succeeded:!!item.state?.complete});
+ }
+ if(records.length)await updateImported(rows=>[...records,...rows].slice(0,10000));
+ return records.length;
 }

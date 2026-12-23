@@ -85,6 +85,16 @@ struct ProfileImportResult {
         return result
     }
 
+    private struct FolderKey: Hashable {
+        let parent: UUID?
+        let name: String
+
+        init(_ parent: UUID?, _ name: String) {
+            self.parent = parent
+            self.name = name.folding(options: .caseInsensitive, locale: nil)
+        }
+    }
+
     private static func mergeBookmarks(_ incoming: BrowserData, into data: inout BrowserData) -> Int {
         var folders = data.bookmarkFolders ?? []
         var known = Set((data.bookmarks + folders.flatMap(\.pages)).map(\.url))
@@ -92,18 +102,19 @@ struct ProfileImportResult {
         data.bookmarks += incoming.bookmarks.filter { Address.isWeb($0.url) && known.insert($0.url).inserted }
         let children = Dictionary(grouping: incoming.bookmarkFolders ?? [], by: \.parentID)
         var visited: Set<UUID> = []
+        var indices: [FolderKey: Int] = [:]
+        for (index, folder) in folders.enumerated().reversed() {
+            indices[FolderKey(folder.parentID, folder.name)] = index
+        }
 
         func append(_ folder: BookmarkFolder, parent: UUID?, depth: Int) {
             guard depth < 64, visited.insert(folder.id).inserted else { return }
             let name = folder.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return }
-            let index: Int
-            if let match = folders.firstIndex(where: {
-                $0.parentID == parent && $0.name.caseInsensitiveCompare(name) == .orderedSame
-            }) {
-                index = match
-            } else {
-                index = folders.count
+            let key = FolderKey(parent, name)
+            let index = indices[key] ?? folders.count
+            if index == folders.count {
+                indices[key] = index
                 folders.append(BookmarkFolder(name: name, parentID: parent))
             }
             folders[index].pages += folder.pages.filter { Address.isWeb($0.url) && known.insert($0.url).inserted }
